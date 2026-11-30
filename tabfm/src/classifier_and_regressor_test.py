@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
 import unittest
 from unittest import mock
 from absl.testing import absltest
 import numpy as np
 import pandas as pd
+from sklearn import config_context
+from sklearn.exceptions import NotFittedError
 
 try:
   from flax import nnx
@@ -310,7 +313,7 @@ class OOFPredictionTest(absltest.TestCase):
     with mock.patch.object(
         classifier, "_batch_forward", side_effect=mock_forward
     ) as mock_batch_forward:
-      oof_preds = classifier.predict_oof_proba(cv=2)
+      oof_preds, _ = classifier._predict_oof_proba(cv=2)
 
       self.assertEqual(oof_preds.shape, (2, 10, 2))
       self.assertTrue(mock_batch_forward.called)
@@ -465,7 +468,7 @@ class OOFPredictionTest(absltest.TestCase):
     with mock.patch.object(
         regressor, "_batch_forward", side_effect=mock_forward
     ) as mock_batch_forward:
-      oof_preds = regressor.predict_oof(cv=2)
+      oof_preds, _ = regressor._compute_oof_preds_scaled(cv=2)
 
       self.assertEqual(oof_preds.shape, (2, 10))
       self.assertTrue(mock_batch_forward.called)
@@ -504,7 +507,7 @@ class OOFPredictionTest(absltest.TestCase):
     with mock.patch.object(
         classifier, "_batch_forward", side_effect=mock_forward
     ) as mock_batch_forward:
-      oof_preds = classifier.predict_oof_proba(cv=2)
+      oof_preds, _ = classifier._predict_oof_proba(cv=2)
 
       self.assertEqual(oof_preds.shape, (2, 10, 2))
       self.assertTrue(mock_batch_forward.called)
@@ -645,6 +648,63 @@ class BatchForwardTest(absltest.TestCase):
 
 
 @unittest.skipUnless(HAS_JAX, "JAX is required")
+class ModelTypeMismatchTest(absltest.TestCase):
+  """Using the wrong checkpoint type fails fast with an actionable error."""
+
+  def _tiny_model(self, loss):
+    return tabfm_model.TabFM(
+        loss=loss,
+        max_classes=10,
+        embed_dim=8,
+        col_num_blocks=1,
+        col_nhead=2,
+        col_num_inds=8,
+        row_num_blocks=1,
+        row_nhead=2,
+        row_num_cls=1,
+        icl_num_blocks=1,
+        icl_nhead=2,
+        rngs=nnx.Rngs(0),
+    )
+
+  def test_regressor_predict_raises_on_classification_model(self):
+    regressor = TabFMRegressor(
+        model=self._tiny_model("cross_entropy"), n_estimators=2
+    )
+    X = np.random.rand(10, 3)
+    regressor.fit(X, np.random.rand(10))
+
+    with self.assertRaisesRegex(ValueError, "model_type='regression'"):
+      regressor.predict(np.random.rand(4, 3))
+
+  def test_regressor_predict_oof_raises_on_classification_model(self):
+    regressor = TabFMRegressor(
+        model=self._tiny_model("cross_entropy"), n_estimators=2
+    )
+    X = np.random.rand(10, 3)
+    regressor.fit(X, np.random.rand(10))
+
+    with self.assertRaisesRegex(ValueError, "model_type='regression'"):
+      regressor._compute_oof_preds_scaled(cv=2)
+
+  def test_classifier_predict_proba_raises_on_regression_model(self):
+    classifier = TabFMClassifier(model=self._tiny_model("rmse"), n_estimators=2)
+    X = np.random.rand(10, 3)
+    classifier.fit(X, np.array([0, 1] * 5))
+
+    with self.assertRaisesRegex(ValueError, "fit on 2 classes"):
+      classifier.predict_proba(np.random.rand(4, 3))
+
+  def test_classifier_predict_oof_proba_raises_on_regression_model(self):
+    classifier = TabFMClassifier(model=self._tiny_model("rmse"), n_estimators=2)
+    X = np.random.rand(10, 3)
+    classifier.fit(X, np.array([0, 1] * 5))
+
+    with self.assertRaisesRegex(ValueError, "fit on 2 classes"):
+      classifier._predict_oof_proba(cv=2)
+
+
+@unittest.skipUnless(HAS_JAX, "JAX is required")
 class CalibrationTest(absltest.TestCase):
 
   def setUp(self):
@@ -678,7 +738,7 @@ class CalibrationTest(absltest.TestCase):
       )
 
       with mock.patch.object(
-          classifier, "predict_oof_proba", return_value=mock_oof
+          classifier, "_predict_oof_proba", return_value=(mock_oof, None)
       ):
         classifier.fit(X, y)
 
@@ -723,7 +783,7 @@ class CalibrationTest(absltest.TestCase):
       )
 
       with mock.patch.object(
-          classifier, "predict_oof_proba", return_value=mock_oof
+          classifier, "_predict_oof_proba", return_value=(mock_oof, None)
       ):
         classifier.fit(X, y)
 
@@ -797,7 +857,7 @@ class StackingTest(absltest.TestCase):
     mock_oof = np.random.dirichlet([1, 1], size=(2, 10))
 
     with mock.patch.object(
-        classifier, "predict_oof_proba", return_value=mock_oof
+        classifier, "_predict_oof_proba", return_value=(mock_oof, None)
     ):
       classifier.fit(X, y)
 
@@ -830,7 +890,7 @@ class StackingTest(absltest.TestCase):
     mock_oof = np.random.dirichlet([1, 1], size=(2, 50))
 
     with mock.patch.object(
-        classifier, "predict_oof_proba", return_value=mock_oof
+        classifier, "_predict_oof_proba", return_value=(mock_oof, None)
     ):
       with mock.patch.object(classifier, "_fit_calibration") as mock_fit_cal:
         classifier.fit(X, y)
@@ -858,7 +918,7 @@ class StackingTest(absltest.TestCase):
     mock_oof = np.random.dirichlet([1, 1], size=(2, 10))
 
     with mock.patch.object(
-        classifier, "predict_oof_proba", return_value=mock_oof
+        classifier, "_predict_oof_proba", return_value=(mock_oof, None)
     ):
       classifier.fit(X, y)
 
@@ -885,10 +945,11 @@ class StackingTest(absltest.TestCase):
 
     mock_oof = np.random.dirichlet([1, 1], size=(2, 10))
     with mock.patch.object(
-        classifier, "predict_oof_proba", return_value=mock_oof
+        classifier, "_predict_oof_proba", return_value=(mock_oof, None)
     ):
       classifier.fit(X, y)
 
+    self.assertIsNone(classifier.ensemble_generator_.holdout_indices_)
     self.assertEqual(classifier.ensemble_generator_.X_.shape[0], 10)
     patterns_none = classifier.ensemble_generator_.row_subsample_patterns_[
         "none"
@@ -937,6 +998,85 @@ class StackingTest(absltest.TestCase):
       regressor.fit(X, y)
 
     self.assertEqual(mock_forward.call_count, 1)
+
+  def test_max_num_rows_with_enable_nnls_too_small_raises(self):
+    classifier = TabFMClassifier(
+        model=self.model,
+        n_estimators=2,
+        max_num_rows=2000,
+        average_logits=False,
+        enable_nnls=True,
+    )
+    X = np.random.rand(4000, 3)
+    y = np.array([0, 1] * 2000)
+    with self.assertRaisesRegex(ValueError, "reduce training pool by > 20%"):
+      classifier.fit(X, y)
+
+  def test_max_num_rows_with_enable_nnls_classifier(self):
+    classifier = TabFMClassifier(
+        model=self.model,
+        n_estimators=2,
+        max_num_rows=5000,
+        enable_nnls=True,
+        average_logits=False,
+        num_folds_for_cv=5,
+    )
+    X = np.random.rand(10000, 3)
+    y = np.array([0, 1] * 5000)
+
+    # 5% of 10000 is 500, max(1000, 500) = 1000 validation holdout rows.
+    # Left for training pool: 10000 - 1000 = 9000.
+    with mock.patch.object(
+        classifier, "_batch_forward", return_value=np.zeros((2, 1000, 2))
+    ) as mock_forward:
+      classifier.fit(X, y)
+
+    self.assertIsNotNone(classifier.ensemble_generator_.holdout_indices_)
+    self.assertLen(classifier.ensemble_generator_.holdout_indices_, 1000)
+    self.assertEqual(mock_forward.call_count, 1)
+
+  def test_max_num_rows_with_enable_nnls_regressor(self):
+    regressor = TabFMRegressor(
+        model=self.model,
+        n_estimators=2,
+        max_num_rows=5000,
+        enable_nnls=True,
+        num_folds_for_cv=5,
+    )
+    X = np.random.rand(40000, 3)
+    y = np.random.rand(40000)
+
+    # 5% of 40000 is 2000 (true 5% regime between 1k floor and 10k cap).
+    with mock.patch.object(
+        regressor, "_batch_forward", return_value=np.zeros((2, 2000, 1))
+    ) as mock_forward:
+      regressor.fit(X, y)
+
+    self.assertIsNotNone(regressor.ensemble_generator_.holdout_indices_)
+    self.assertLen(regressor.ensemble_generator_.holdout_indices_, 2000)
+    self.assertEqual(mock_forward.call_count, 1)
+
+  def test_max_num_rows_greater_than_N_with_enable_nnls_uses_cv(self):
+    classifier = TabFMClassifier(
+        model=self.model,
+        n_estimators=2,
+        max_num_rows=6000,
+        enable_nnls=True,
+        average_logits=False,
+        num_folds_for_cv=5,
+    )
+    X = np.random.rand(5500, 3)
+    y = np.array([0, 1] * 2750)
+
+    # With max_num_rows=6000 >= N=5500, no holdout set is partitioned and
+    # evaluation runs standard 5-fold CV (1100 validation rows per fold).
+    with mock.patch.object(
+        classifier, "_batch_forward", return_value=np.zeros((2, 1100, 2))
+    ) as mock_forward:
+      classifier.fit(X, y)
+
+    self.assertIsNone(classifier.ensemble_generator_.holdout_indices_)
+    self.assertEqual(mock_forward.call_count, 5)
 
 
 class EnsemblePresetTest(absltest.TestCase):
@@ -1011,6 +1151,67 @@ class LabelEncodingTest(absltest.TestCase):
     self.assertEqual(clf.y_encoder_.mode, "alphabetical")
 
 
+class NotFittedTest(absltest.TestCase):
+
+  def test_predict_before_fit_raises_not_fitted(self):
+    X = np.zeros((3, 2))
+    with self.assertRaises(NotFittedError):
+      TabFMRegressor(model=mock.Mock()).predict(X)
+    with self.assertRaises(NotFittedError):
+      TabFMClassifier(model=mock.Mock()).predict(X)
+
+
+@unittest.skipUnless(HAS_JAX, "JAX is required")
+class EstimatorPickleTest(absltest.TestCase):
+  """Fitted estimators must survive pickle after a predict.
+
+  AutoGluon / TabArena save the fitted estimator with stdlib pickle. The
+  first predict memoizes nnx.jit-compiled step functions on the estimator
+  (see _batch_forward); those closures cannot be pickled, so they are
+  dropped from the pickled state and rebuilt lazily after restore.
+  """
+
+  def _tiny_model(self, loss):
+    return tabfm_model.TabFM(
+        loss=loss,
+        max_classes=10,
+        embed_dim=8,
+        col_num_blocks=1,
+        col_nhead=2,
+        col_num_inds=8,
+        row_num_blocks=1,
+        row_nhead=2,
+        row_num_cls=1,
+        icl_num_blocks=1,
+        icl_nhead=2,
+        rngs=nnx.Rngs(0),
+    )
+
+  def test_classifier_pickle_round_trip_after_predict(self):
+    classifier = TabFMClassifier(
+        model=self._tiny_model("cross_entropy"), n_estimators=2
+    )
+    X = np.random.rand(12, 3)
+    X_test = np.random.rand(4, 3)
+    classifier.fit(X, np.array([0, 1] * 6))
+    proba = classifier.predict_proba(X_test)
+
+    restored = pickle.loads(pickle.dumps(classifier))
+
+    np.testing.assert_allclose(restored.predict_proba(X_test), proba)
+
+  def test_regressor_pickle_round_trip_after_predict(self):
+    regressor = TabFMRegressor(model=self._tiny_model("rmse"), n_estimators=2)
+    X = np.random.rand(12, 3)
+    X_test = np.random.rand(4, 3)
+    regressor.fit(X, np.random.rand(12))
+    preds = regressor.predict(X_test)
+
+    restored = pickle.loads(pickle.dumps(regressor))
+
+    np.testing.assert_allclose(restored.predict(X_test), preds)
+
+
 class DatetimeDetectionTest(absltest.TestCase):
 
   def test_detects_datetime_in_object_and_string_dtypes(self):
@@ -1043,6 +1244,61 @@ class DatetimeDetectionTest(absltest.TestCase):
             "k", "l", "m", "2020-01-01", "2021-05-02"]  # 2/20 = 10% dates
     self.assertFalse(_looks_like_datetime(pd.Series(vals, dtype=object)))
     self.assertFalse(_looks_like_datetime(pd.Series(vals, dtype="string")))
+
+
+class ColumnNameRobustnessTest(absltest.TestCase):
+
+  def test_duplicate_column_names_raise_a_clear_error(self):
+    # Joins/concats commonly produce duplicate column names. sklearn's
+    # ColumnTransformer cannot process them, so fail fast with an actionable
+    # message instead of the cryptic "'DataFrame' object has no attribute
+    # 'dtype'" raised previously.
+    X = pd.DataFrame(
+        [[1.0, "x", 2.0], [3.0, "y", 4.0], [5.0, "x", 6.0]],
+        columns=["a", "b", "a"],
+    )
+
+    with self.assertRaisesRegex(ValueError, r"duplicate column names.*'a'"):
+      TransformToNumerical(min_cat_frequency=1).fit(X)
+
+  def test_classifier_fit_duplicate_column_names_raises_clear_error(self):
+    classifier = TabFMClassifier(
+        model=mock.Mock(max_classes=10), n_estimators=2
+    )
+    X = pd.DataFrame(np.random.rand(10, 2), columns=["a", "a"])
+    y = np.array([0, 1] * 5)
+
+    with self.assertRaisesRegex(ValueError, "duplicate column names"):
+      classifier.fit(X, y)
+
+  def test_datetime_column_with_non_string_name(self):
+    # DataFrames built from arrays get integer column labels; the datetime
+    # expansion used to crash on `0 + "."` when building derived names.
+    X = pd.DataFrame({0: pd.date_range("2020-01-01", periods=4, freq="D")})
+
+    out = TransformToNumerical().fit_transform(X)
+
+    self.assertEqual(out.shape, (4, 5))  # unix-ns + 4 derived features
+
+
+class GlobalPandasOutputTest(absltest.TestCase):
+  """Fit must ignore a user's global transform_output="pandas" config."""
+
+  def test_regressor_fit_with_pandas_output_config(self):
+    # A user who calls sklearn.set_config(transform_output="pandas") used to
+    # crash the regressor: the internal target StandardScaler returned a
+    # DataFrame, and `.flatten()` on it raised AttributeError. See issue #58.
+    regressor = TabFMRegressor(n_estimators=2, model=mock.Mock())
+
+    X = np.random.rand(10, 4)
+    y = np.random.rand(10)
+
+    with config_context(transform_output="pandas"):
+      regressor.fit(X, y)
+      # The target scaler stays pinned to ndarray output under the config.
+      scaled = regressor.y_scaler_.transform(y.reshape(-1, 1))
+
+    self.assertIsInstance(scaled, np.ndarray)
 
 
 if __name__ == "__main__":

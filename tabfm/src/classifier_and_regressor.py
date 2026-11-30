@@ -49,6 +49,7 @@ except ImportError:
 
 try:
   import torch
+  from tabfm.src.pytorch.model import move_cache_to_device
   HAS_TORCH = True
 except ImportError:
   HAS_TORCH = False
@@ -297,8 +298,8 @@ class DatetimeTransformer(BaseEstimator, TransformerMixin):
   dayofweek) in addition to its Unix-nanosecond integer representation.
   """
 
-  features_in: List[str]
-  _fillna_map: Dict[str, Any]
+  features_in: List[int]
+  _fillna_map: Dict[int, Any]
 
   def __init__(self, features: Optional[List[str]] = None):
     """Initialises the transformer.
@@ -326,12 +327,14 @@ class DatetimeTransformer(BaseEstimator, TransformerMixin):
     """
     if not isinstance(X, pd.DataFrame):
       X = pd.DataFrame(X)
-    self.features_in = list(X.columns)
-    for feature in self.features_in:
+    # Track columns by position: non-string column names would break the
+    # synthetic "<column>.<part>" labels built in transform().
+    self.features_in = list(range(X.shape[1]))
+    for pos in self.features_in:
       series = pd.to_datetime(
-          X[feature], utc=True, errors="coerce", format="mixed"
+          X.iloc[:, pos], utc=True, errors="coerce", format="mixed"
       )
-      self._fillna_map[feature] = series.mean()
+      self._fillna_map[pos] = series.mean()
     return self
 
   def transform(self, X: Any) -> np.ndarray:
@@ -346,18 +349,18 @@ class DatetimeTransformer(BaseEstimator, TransformerMixin):
     if not isinstance(X, pd.DataFrame):
       X = pd.DataFrame(X)
     X_datetime = pd.DataFrame(index=X.index)
-    for feature in self.features_in:
+    for pos in self.features_in:
       series = pd.to_datetime(
-          X[feature].copy(), utc=True, errors="coerce", format="mixed"
+          X.iloc[:, pos].copy(), utc=True, errors="coerce", format="mixed"
       )
       broken_idx = series[
           (series == "NaT") | series.isna() | series.isnull()
       ].index
       if len(broken_idx) > 0:
-        series.loc[broken_idx] = self._fillna_map[feature]
-      X_datetime[feature] = pd.to_numeric(series)
+        series.loc[broken_idx] = self._fillna_map[pos]
+      X_datetime[f"{pos}"] = pd.to_numeric(series)
       for dt_feature in self.features:
-        X_datetime[feature + "." + dt_feature] = getattr(
+        X_datetime[f"{pos}.{dt_feature}"] = getattr(
             series.dt, dt_feature
         ).astype(np.int64)
     return X_datetime.values
@@ -414,25 +417,33 @@ class TransformToNumerical(TransformerMixin, BaseEstimator):
       self.tfm_ = FunctionTransformer()
       return self
 
-    datetime_cols = []
-    cat_cols = []
-    numeric_cols = []
+    if X.columns.duplicated().any():
+      # sklearn's ColumnTransformer rejects duplicate column names; fail fast
+      # here with an actionable message instead of crashing mid-pipeline.
+      raise ValueError(
+          "X contains duplicate column names:"
+          f" {X.columns[X.columns.duplicated()].unique().tolist()}. Rename or"
+          " deduplicate them before fitting, e.g. with"
+          " X.columns = range(X.shape[1])."
+      )
 
-    for col in X.columns:
-      series = X[col]
+    datetime_pos = []
+    cat_pos = []
+    numeric_pos = []
+
+    # Classify columns by position so column labels (which may be ints or
+    # other non-strings) are never used for lookups.
+    for pos in range(X.shape[1]):
+      series = X.iloc[:, pos]
       if pd.api.types.is_datetime64_any_dtype(series.dtype):
-        datetime_cols.append(col)
+        datetime_pos.append(pos)
       elif _looks_like_datetime(series):
-        datetime_cols.append(col)
+        datetime_pos.append(pos)
       elif pd.api.types.is_numeric_dtype(series.dtype):
-        numeric_cols.append(col)
+        numeric_pos.append(pos)
       else:
         # fallback to categorical if unknown
-        cat_cols.append(col)
-
-    cat_pos = [X.columns.get_loc(col) for col in cat_cols]
-    numeric_pos = [X.columns.get_loc(col) for col in numeric_cols]
-    datetime_pos = [X.columns.get_loc(col) for col in datetime_cols]
+        cat_pos.append(pos)
 
     self.tfm_ = ColumnTransformer(
         transformers=[
@@ -887,7 +898,7 @@ class FeatureShuffler:
           f"Unknown method: {self.method}. Use 'random' or 'none'."
       )
 
-    return [np.array(p) for p in shuffle_patterns]
+    return [np.asarray(p, dtype=np.intp) for p in shuffle_patterns]
 
 
 class PreprocessingPipeline(TransformerMixin, BaseEstimator):
@@ -1052,6 +1063,8 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
     svd_pool_end_: Ending column index in ``X_`` for the SVD features pool.
     k_crosses_list_: List of feature cross counts to sample per ensemble member.
     k_svd_list_: List of SVD feature counts to sample per ensemble member.
+    holdout_indices_: Array of absolute row indices in ``X_`` reserved for
+      global holdout validation when max_num_rows < dataset size.
   """
 
   norm_methods_: List[str]
@@ -1078,6 +1091,7 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
   svd_pool_end_: int
   k_crosses_list_: List[int]
   k_svd_list_: List[int]
+  holdout_indices_: Optional[np.ndarray]
 
   def __init__(
       self,
@@ -1095,6 +1109,7 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
       total_svd_pool: Optional[int] = None,
       random_state: Optional[int] = None,
       task: str = "classification",
+      reserve_holdout_set: bool = False,
   ):
     """Initialises the generator.
 
@@ -1119,6 +1134,8 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
         ensemble member, or ``0`` to disable.
       total_svd_pool: Total pool size of SVD features to generate.
       task: Either ``"classification"`` or ``"regression"``.
+      reserve_holdout_set: Whether to reserve holdout validation rows when
+        max_num_rows < dataset size.
     """
     self.n_estimators = n_estimators
     self.norm_methods = norm_methods
@@ -1134,6 +1151,27 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
     self.total_svd_pool = total_svd_pool
     self.random_state = random_state
     self.task = task
+    self.reserve_holdout_set = reserve_holdout_set
+
+  @property
+  def holdout_indices(self) -> Optional[np.ndarray]:
+    """Public read-only accessor for global holdout validation row indices."""
+    return self.holdout_indices_
+
+  def _compute_holdout_val_size(self, n_samples: int) -> int:
+    """Compute target holdout validation set size for row-subsampling regime.
+
+    When max_num_rows is active alongside shared validation calculation,
+    we reserve a 5% holdout partition bounded between 1,000 and 10,000 rows.
+
+    Args:
+      n_samples: Total number of raw rows in the input dataset.
+
+    Returns:
+      Number of sample rows to isolate for global holdout validation.
+    """
+    return min(10000, max(1000, int(0.05 * n_samples)))
+
 
   def _get_n_features_to_add(
       self, n_features_requested: Union[int, str, None], n_cols: int
@@ -1423,7 +1461,30 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
     if self.max_num_rows is not None:
       n_rows = min(n_rows, self.max_num_rows)
 
-    if n_rows < self.X_.shape[0]:
+    self.holdout_indices_ = None
+    if self.reserve_holdout_set:
+      n_val = self._compute_holdout_val_size(self.X_.shape[0])
+      if n_val > 0.20 * self.X_.shape[0]:
+        raise ValueError(
+            f"Dataset size N ({self.X_.shape[0]}) is too small to reserve"
+            f" {n_val} holdout validation rows (would reduce training pool by >"
+            " 20%). To fix this, either increase max_num_rows to be >= N (or"
+            " set it to None) so all rows are used via cross-validation without"
+            " holdout deduction, or disable NNLS and calibration. Setting"
+            " max_num_rows >= 5000 will ensure there are always sufficient"
+            " rows to support a holdout set when needed."
+        )
+      all_indices = list(range(self.X_.shape[0]))
+      val_indices_list = self.rng_.sample(all_indices, n_val)
+      val_set = set(val_indices_list)
+      train_pool = [i for i in all_indices if i not in val_set]
+      self.holdout_indices_ = np.array(val_indices_list)
+      actual_n_rows = min(len(train_pool), n_rows)
+      row_subsample_patterns = [
+          np.array(self.rng_.sample(train_pool, actual_n_rows))
+          for _ in range(self.n_estimators)
+      ]
+    elif n_rows < self.X_.shape[0]:
       row_subsample_patterns = [
           np.array(self.rng_.sample(range(self.X_.shape[0]), n_rows))
           for _ in range(self.n_estimators)
@@ -1432,7 +1493,7 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
       row_subsample_patterns = [None] * self.n_estimators
 
     # 5. Combine into configurations
-    shuffle_shift_cat_configs = list(
+    config_tuples = list(
         zip(
             shuffle_patterns,
             shift_offsets,
@@ -1440,14 +1501,14 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
             row_subsample_patterns,
         )
     )
-    self.rng_.shuffle(shuffle_shift_cat_configs)
+    self.rng_.shuffle(config_tuples)
 
     # 6. Assign Normalization Methods
     num_cycles = (
         self.n_estimators + len(self.norm_methods_) - 1
     ) // len(self.norm_methods_)
     norm_methods_for_estimators = (self.norm_methods_ * num_cycles)[: self.n_estimators]
-    full_configs = list(zip(norm_methods_for_estimators, shuffle_shift_cat_configs))
+    full_configs = list(zip(norm_methods_for_estimators, config_tuples))
 
     # Group by normalization method and separate components
     ensemble_configs: collections.OrderedDict = collections.OrderedDict()
@@ -1524,33 +1585,76 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
         X_test=None, train_fold=train_fold, val_fold=val_fold
     )
 
+  def transform_holdout(
+      self,
+  ) -> Tuple[collections.OrderedDict, List[np.ndarray]]:
+    """Generate ensemble data views for global holdout validation evaluation.
+
+    Relies on self.holdout_indices_ to define the validation set.
+
+    Returns:
+      A tuple containing:
+        - data: Ordered dictionary mapping normalization string keys to
+          (X_ensemble, y_ensemble) arrays formatted identically to transform().
+        - val_indices_list: List of absolute sample indices in the training set
+          corresponding to validation query rows for each ensemble member.
+    """
+    assert self.holdout_indices_ is not None, "Holdout set not initialized."
+    return self._transform_features(
+        X_test=None, val_indices=self.holdout_indices_,
+    )
+
   def _transform_features(
       self,
       X_test: Optional[np.ndarray],
       train_fold: Optional[np.ndarray] = None,
       val_fold: Optional[np.ndarray] = None,
+      val_indices: Optional[np.ndarray] = None,
   ) -> Tuple[collections.OrderedDict, List[np.ndarray]]:
     """Shared helper to construct transformed feature and target dictionaries.
 
     Handles feature formatting, categorical value permutations, scaling, and
-    padding for both standard test inference (transform) and out-of-fold
-    cross-validation (transform_fold).
+    padding for standard test inference, out-of-fold cross-validation, and
+    global holdout validation evaluations. Either X_test alone, train_fold and
+    val_fold alone, or val_indices alone must be specified, corresponding to
+    each of these three cases.
 
     Args:
       X_test: 2D feature array of test queries of shape (n_samples, n_features).
-        If None, the evaluation test queries are taken from self.X_[val_fold]
-        during cross-validation.
+        If None, the evaluation test queries are taken from a validation or
+        hold-out portion of the training set self.X_.
       train_fold: Optional array of indices selecting in-context training rows
         during cross-validation. If None, all active training rows are used.
       val_fold: Optional array of indices selecting evaluation validation rows
         during cross-validation.
+      val_indices: Optional array of absolute row indices in self.X_ reserved
+        for global holdout validation.
 
     Returns:
       A tuple containing:
         - data: Ordered dictionary mapping normalization keys to transformed
           feature and target batches.
-        - val_indices_list: List of absolute validation row indices per config.
+        - val_indices_list: List of absolute validation row indices per ensemble
+          member, in the order of iterating over self.ensemble_configs_ in an
+          outer loop and self.ensemble_configs_[norm_method] in an inner loop.
     """
+    assert ((
+        X_test is not None
+        and train_fold is None
+        and val_fold is None
+        and val_indices is None
+    ) or (
+        X_test is None
+        and train_fold is not None
+        and val_fold is not None
+        and val_indices is None
+    ) or (
+        X_test is None
+        and train_fold is None
+        and val_fold is None
+        and val_indices is not None
+    ))
+
     y = self.y_
     N = len(y)
 
@@ -1559,9 +1663,9 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
     max_features = 0
     for (
         norm_method,
-        shuffle_shift_cat_configs,
+        config_tuples,
     ) in self.ensemble_configs_.items():
-      for shuffle_pattern, _, _, _ in shuffle_shift_cat_configs:
+      for shuffle_pattern, _, _, _ in config_tuples:
         max_features = max(max_features, len(shuffle_pattern))
 
     data: collections.OrderedDict = collections.OrderedDict()
@@ -1569,7 +1673,7 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
 
     for (
         norm_method,
-        shuffle_shift_cat_configs,
+        config_tuples,
     ) in self.ensemble_configs_.items():
       preprocessor = self.preprocessors_[norm_method]
       X_ensemble = []
@@ -1580,16 +1684,26 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
           shift_offset,
           cat_perm,
           row_sub_pattern,
-      ) in shuffle_shift_cat_configs:
+      ) in config_tuples:
         in_bag_idx = (
             row_sub_pattern if row_sub_pattern is not None else np.arange(N)
         )
 
-        if train_fold is not None and val_fold is not None:
+        if val_indices is not None:
+          # Global holdout validation: val_indices are direct absolute
+          # row indices in self.X_.
+          train_idx = in_bag_idx
+          val_idx = val_indices
+          val_indices_list.append(val_idx)
+        elif train_fold is not None and val_fold is not None:
+          # Standard CV fold evaluation: train_fold and val_fold are
+          # relative slices into in_bag_idx.
           train_idx = in_bag_idx[train_fold]
           val_idx = in_bag_idx[val_fold]
           val_indices_list.append(val_idx)
         else:
+          # Standard test inference: in_bag_idx contains all active
+          # training rows.
           train_idx = in_bag_idx
           val_idx = None
 
@@ -1606,15 +1720,9 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
           _apply_categorical_permutation(X_full, cat_perm)
           X_variant_instance = preprocessor.transform(X_full)
         else:
-          X_train_trans = getattr(
-              preprocessor, "X_transformed_", preprocessor.transform(self.X_)
-          )[train_idx]
+          X_train_trans = preprocessor.X_transformed_[train_idx]
           X_test_trans = (
-              getattr(
-                  preprocessor,
-                  "X_transformed_",
-                  preprocessor.transform(self.X_),
-              )[val_idx]
+              preprocessor.X_transformed_[val_idx]
               if val_idx is not None
               else preprocessor.transform(X_test)
           )
@@ -1680,6 +1788,184 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
     cat_masks_all = np.stack(cat_masks_all, axis=0)
     ds_all = np.array(ds_all, dtype=np.int32)
     return Xs_all, ys_all, cat_masks_all, ds_all, configs_flat
+
+  def prepare_test_tensors(
+      self, data: collections.OrderedDict
+  ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[Any]]:
+    """Like prepare_ensemble_tensors(), but for test-only data (no labels).
+
+    Used by the cache_context=True decode path (see transform_test_only()),
+    where data maps norm_method -> (Xs, None) instead of (Xs, ys).
+
+    Args:
+      data: Ordered dictionary mapping normalization string keys to Xs
+        tensors (e.g., returned by transform_test_only()).
+
+    Returns:
+      Tuple containing:
+        - Xs_all: Concatenated feature array across all ensemble configs.
+        - cat_masks_all: Stacked boolean masks indicating categorical indices.
+        - ds_all: Array indicating sequence lengths per config.
+        - configs_flat: Flattened list of ensemble config tuples.
+    """
+    max_features = max(Xs.shape[-1] for _, (Xs, _) in data.items())
+    Xs_all, cat_masks_all, ds_all = [], [], []
+    configs_flat = []
+
+    for norm_method, (Xs, _) in data.items():
+      Xs_all.append(Xs)
+      configs = self.ensemble_configs_[norm_method]
+      for config in configs:
+        configs_flat.append(config)
+        shuffle_pattern, _, _, _ = config
+        mask = np.zeros(self.n_features_in_, dtype=np.bool_)
+        if hasattr(self, "cat_features_"):
+          mask[self.cat_features_] = True
+        ds_all.append(len(shuffle_pattern))
+        cat_mask = _pad_cat_mask(mask[shuffle_pattern], max_features)
+        cat_masks_all.append(cat_mask)
+
+    Xs_all = np.concatenate(Xs_all, axis=0)
+    cat_masks_all = np.stack(cat_masks_all, axis=0)
+    ds_all = np.array(ds_all, dtype=np.int32)
+    return Xs_all, cat_masks_all, ds_all, configs_flat
+
+  def transform_context_only(self) -> collections.OrderedDict:
+    """Builds per-member context-only (training-row) feature/label tensors.
+
+    Used to build a cache_context=True prefill cache at fit() time. This
+    mirrors exactly the "training rows" half of what _transform_features()
+    computes for the concatenated train+test tensor (same preprocessing,
+    same categorical-permutation handling, same shuffle pattern and
+    class-shift offset per config) but omits ever concatenating test rows.
+
+    This is correct because every preprocessor.transform() step, including
+    _apply_categorical_permutation(), is row-independent: each output row is
+    computed from that row's values and fit-time statistics, not from other
+    rows in the batch.
+
+    Returns:
+      OrderedDict mapping each norm_method to a tuple (Xs, ys) with the
+      same shapes/semantics as transform()'s "training" portion.
+    """
+    check_is_fitted(self, ["ensemble_configs_"])
+    y = self.y_
+    N = len(y)
+
+    max_features = 0
+    for (
+        norm_method,
+        config_tuples,
+    ) in self.ensemble_configs_.items():
+      for shuffle_pattern, _, _, _ in config_tuples:
+        max_features = max(max_features, len(shuffle_pattern))
+
+    data: collections.OrderedDict = collections.OrderedDict()
+    for (
+        norm_method,
+        config_tuples,
+    ) in self.ensemble_configs_.items():
+      preprocessor = self.preprocessors_[norm_method]
+      X_ensemble = []
+      y_ensemble = []
+
+      for (
+          shuffle_pattern,
+          shift_offset,
+          cat_perm,
+          row_sub_pattern,
+      ) in config_tuples:
+        in_bag_idx = (
+            row_sub_pattern if row_sub_pattern is not None else np.arange(N)
+        )
+        train_idx = in_bag_idx
+        y_to_use = y[train_idx]
+
+        if cat_perm:
+          X_train_to_use = self.X_[train_idx].copy()
+          _apply_categorical_permutation(X_train_to_use, cat_perm)
+          X_variant_instance = preprocessor.transform(X_train_to_use)
+        else:
+          X_variant_instance = preprocessor.X_transformed_[train_idx]
+
+        shuffled_cols = X_variant_instance[:, shuffle_pattern]
+        shuffled_cols = _pad_features(shuffled_cols, max_features)
+        X_ensemble.append(shuffled_cols)
+
+        if self.task == "classification":
+          y_ensemble.append((y_to_use + shift_offset) % self.n_classes_)
+        else:
+          y_ensemble.append(y_to_use)
+
+      data[norm_method] = (
+          np.stack(X_ensemble, axis=0),
+          np.stack(y_ensemble, axis=0),
+      )
+
+    return data
+
+  def transform_test_only(self, X: Any) -> collections.OrderedDict:
+    """Builds per-member test-only feature tensors (no context rows).
+
+    Used for the cache_context=True decode path at predict_proba() time.
+    Mirrors exactly the "test rows" half of what _transform_features()
+    computes for the concatenated train+test tensor (see
+    transform_context_only() for why omitting the concatenation is safe).
+
+    Args:
+      X: Array-like of shape (n_test_samples, n_features).
+
+    Returns:
+      OrderedDict mapping each norm_method to a tuple (Xs, None) where
+      Xs has shape (n_configs, n_test, n_features).
+    """
+    check_is_fitted(self, ["ensemble_configs_"])
+    X = self.unique_filter_.transform(X)
+
+    if hasattr(self, "cross_pairs_") and self.cross_pairs_:
+      X = _append_cross_features(X, self.cross_pairs_)
+
+    if hasattr(self, "svd_pipeline_") and self.svd_pipeline_:
+      X = _append_svd_features(
+          X, self.n_original_features_, self.svd_pipeline_, is_train=False
+      )
+
+    max_features = 0
+    for (
+        norm_method,
+        config_tuples,
+    ) in self.ensemble_configs_.items():
+      for shuffle_pattern, _, _, _ in config_tuples:
+        max_features = max(max_features, len(shuffle_pattern))
+
+    data: collections.OrderedDict = collections.OrderedDict()
+    for (
+        norm_method,
+        config_tuples,
+    ) in self.ensemble_configs_.items():
+      preprocessor = self.preprocessors_[norm_method]
+      X_ensemble = []
+
+      for (
+          shuffle_pattern,
+          _,
+          cat_perm,
+          _,
+      ) in config_tuples:
+        if cat_perm:
+          X_test_to_use = X.copy()
+          _apply_categorical_permutation(X_test_to_use, cat_perm)
+          X_variant_instance = preprocessor.transform(X_test_to_use)
+        else:
+          X_variant_instance = preprocessor.transform(X)
+
+        shuffled_cols = X_variant_instance[:, shuffle_pattern]
+        shuffled_cols = _pad_features(shuffled_cols, max_features)
+        X_ensemble.append(shuffled_cols)
+
+      data[norm_method] = (np.stack(X_ensemble, axis=0), None)
+
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -1819,7 +2105,216 @@ def _predict_step_pytorch(
   with torch.no_grad():
     out_t = model(X_t, y_t, train_size_t, cat_mask=cat_mask_t, d=d_t)
 
-  return out_t.cpu().numpy()
+  return out_t.float().cpu().numpy()  # upcast: numpy has no bfloat16
+
+
+def _build_context_cache_pytorch(
+    model: Any,
+    ensemble_generator: "EnsembleGenerator",
+    batch_size: Optional[int],
+    maybe_quantize_kv_cache: bool = True,
+    keep_cache_on_device: bool = True,
+) -> Tuple[List[Any], int]:
+  """Prefills each ensemble member's in-context (training) rows once.
+
+  Shared by TabFMClassifier._build_context_cache() and
+  TabFMRegressor._build_context_cache() (cache_context=True). Runs
+  model.prefill() once per ensemble member, batched the same way
+  _batch_forward() batches the uncached forward pass (via batch_size).
+
+  Args:
+    model: PyTorch TabFM nn.Module.
+    ensemble_generator: Fitted EnsembleGenerator.
+    batch_size: Number of ensemble members per model.prefill() call (None
+      or 0 means all at once).
+    maybe_quantize_kv_cache: If True (default) and the cache supports it
+      (ICLearningCache.quantize()), int8-quantize the ICL K/V right after
+      prefill to reduce the resident memory of holding every ensemble
+      member's cache on-device at once.
+    keep_cache_on_device: If True (default), keep each cache on the model's
+      device. If False, move it to CPU right after building (traded for
+      lower steady-state device memory at the cost of a transfer on every
+      predict call; see _decode_context_cache_pytorch()).
+
+  Returns:
+    Tuple of (caches, n_members): caches is the list of per-batch cache
+    dicts returned by model.prefill(), and n_members is the total number
+    of ensemble members (used later to detect a stale cache).
+  """
+  data_ctx = ensemble_generator.transform_context_only()
+  Xs_ctx, ys_ctx, cat_masks_ctx, ds_ctx, _ = (
+      ensemble_generator.prepare_ensemble_tensors(data_ctx)
+  )
+
+  n_members = Xs_ctx.shape[0]
+  batch_size_per_process = batch_size or n_members
+  n_batches = math.ceil(n_members / batch_size_per_process)
+  if n_batches > 1:
+    Xs_split = np.array_split(Xs_ctx, n_batches)
+    ys_split = np.array_split(ys_ctx, n_batches)
+    cat_masks_split = np.array_split(cat_masks_ctx, n_batches)
+    ds_split = np.array_split(ds_ctx, n_batches)
+  else:
+    Xs_split = [Xs_ctx]
+    ys_split = [ys_ctx]
+    cat_masks_split = [cat_masks_ctx]
+    ds_split = [ds_ctx]
+
+  device = next(model.parameters()).device
+  caches = []
+  with torch.no_grad():
+    for X_batch, y_batch, cat_mask_batch, ds_batch in zip(
+        Xs_split, ys_split, cat_masks_split, ds_split
+    ):
+      X_t = torch.from_numpy(X_batch).to(device, dtype=torch.float32)
+      y_t = torch.from_numpy(y_batch).to(device)
+      if y_t.dtype == torch.float64:
+        y_t = y_t.to(torch.float32)
+      cat_mask_t = torch.from_numpy(cat_mask_batch).to(device)
+      d_t = torch.from_numpy(ds_batch).to(device)
+      _, cache = model.prefill(X_t, y_t, cat_mask=cat_mask_t, d=d_t)
+      icl_cache = cache.get("icl")
+      if maybe_quantize_kv_cache and hasattr(icl_cache, "quantize"):
+        cache["icl"] = icl_cache.quantize()
+      if not keep_cache_on_device:
+        cache = move_cache_to_device(cache, "cpu")
+      caches.append(cache)
+
+  return caches, n_members
+
+
+def _decode_context_cache_pytorch(
+    model: Any,
+    ensemble_generator: "EnsembleGenerator",
+    X_transformed: np.ndarray,
+    context_caches: List[Any],
+    expected_n_members: int,
+    batch_size: Optional[int],
+    keep_cache_on_device: bool = True,
+) -> np.ndarray:
+  """Decodes test rows against a context cache from _build_context_cache_pytorch().
+
+  Shared by TabFMClassifier._predict_proba_internal_cached() and
+  TabFMRegressor._predict_internal_cached(). Builds test-only feature
+  tensors (via transform_test_only(), which does not concatenate the
+  training context) and calls model.decode() per ensemble-member batch
+  against its cached context, using the same batching as
+  _build_context_cache_pytorch()/_batch_forward(). model.decode() dequantizes
+  any int8-quantized K/V internally (see MultiheadAttention.forward()).
+
+  Args:
+    model: PyTorch TabFM nn.Module.
+    ensemble_generator: Fitted EnsembleGenerator.
+    X_transformed: Already-X_encoder_-transformed test features.
+    context_caches: List of per-batch cache dicts from
+      _build_context_cache_pytorch().
+    expected_n_members: Total ensemble member count recorded at fit() time.
+    batch_size: Number of ensemble members per model.decode() call.
+    keep_cache_on_device: If False, each batch's cache was moved to CPU by
+      _build_context_cache_pytorch(); move it back to the model's device for
+      this call.
+
+  Returns:
+    np.ndarray of shape (n_members, n_test, output_dim).
+
+  Raises:
+    RuntimeError: If the ensemble member count changed since fit(), or the
+      batch grouping does not match the cached batches.
+  """
+  data_test = ensemble_generator.transform_test_only(X_transformed)
+  Xs_test, cat_masks_test, ds_test, _ = (
+      ensemble_generator.prepare_test_tensors(data_test)
+  )
+
+  n_members = Xs_test.shape[0]
+  if n_members != expected_n_members:
+    raise RuntimeError(
+        f"Number of ensemble members changed between fit() ({expected_n_members})"
+        f" and predict() ({n_members}); the context cache is stale."
+    )
+
+  batch_size_per_process = batch_size or n_members
+  n_batches = math.ceil(n_members / batch_size_per_process)
+  if n_batches > 1:
+    Xs_split = np.array_split(Xs_test, n_batches)
+    cat_masks_split = np.array_split(cat_masks_test, n_batches)
+    ds_split = np.array_split(ds_test, n_batches)
+  else:
+    Xs_split = [Xs_test]
+    cat_masks_split = [cat_masks_test]
+    ds_split = [ds_test]
+
+  if len(Xs_split) != len(context_caches):
+    raise RuntimeError(
+        "Batch grouping mismatch between fit()-time context cache"
+        f" ({len(context_caches)} groups) and predict()"
+        f" ({len(Xs_split)} groups); this should not happen because both"
+        " use the same total member count and batch_size."
+    )
+
+  device = next(model.parameters()).device
+  outputs = []
+  with torch.no_grad():
+    for X_batch, cat_mask_batch, ds_batch, cache in zip(
+        Xs_split, cat_masks_split, ds_split, context_caches
+    ):
+      X_t = torch.from_numpy(X_batch).to(device, dtype=torch.float32)
+      cat_mask_t = torch.from_numpy(cat_mask_batch).to(device)
+      d_t = torch.from_numpy(ds_batch).to(device)
+      if not keep_cache_on_device:
+        cache = move_cache_to_device(cache, device)
+      out_t = model.decode(X_t, cache, cat_mask=cat_mask_t, d=d_t)
+      outputs.append(out_t.float().cpu().numpy())
+  return np.concatenate(outputs, axis=0)
+
+
+# Compiled predict step functions memoized on the estimators by
+# _batch_forward(). They close over nnx.jit state and cannot be pickled.
+_COMPILED_PREDICT_CACHE_ATTRS = (
+    "_predict_step_compiled_with_cat",
+    "_predict_step_compiled_no_cat",
+)
+def _check_classifier_output_dim(output_dim: int, n_classes: int) -> None:
+  """Validates that the model produces logits for all target classes.
+
+  Args:
+    output_dim: Size of the model output's last axis.
+    n_classes: Number of classes seen during fit.
+
+  Raises:
+    ValueError: If the model outputs fewer values per row than there are
+      classes, which usually means a regression checkpoint is being used for
+      classification.
+  """
+  if output_dim < n_classes:
+    raise ValueError(
+        f"The model returned {output_dim} value(s) per row, but this"
+        f" TabFMClassifier was fit on {n_classes} classes. This usually means"
+        " a regression checkpoint is being used for classification. Load the"
+        " classification weights instead, e.g."
+        " `tabfm_v1_0_0.load(model_type='classification')`."
+    )
+
+
+def _check_regressor_output_dim(output_dim: int) -> None:
+  """Validates that the model produces scalar regression outputs.
+
+  Args:
+    output_dim: Size of the model output's last axis.
+
+  Raises:
+    ValueError: If the model outputs more than one value per row, which
+      usually means a classification checkpoint is being used for regression.
+  """
+  if output_dim != 1:
+    raise ValueError(
+        f"The model returned {output_dim} values per row, but TabFMRegressor"
+        " expects a single regression output. This usually means a"
+        " classification checkpoint is being used for regression; note that"
+        " `tabfm_v1_0_0.load()` defaults to the classification weights. Load"
+        " the regression weights instead with"
+        " `tabfm_v1_0_0.load(model_type='regression')`."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1886,6 +2381,9 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
       nnls_beta: float = 0.75,
       calibration_lambda: float = 1e-2,
       min_rows_for_single_val_split: int = 2000,
+      cache_context: bool = False,
+      maybe_quantize_kv_cache: bool = True,
+      keep_cache_on_device: bool = True,
   ):
     """Initialises the classifier.
 
@@ -1929,6 +2427,25 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
       min_rows_for_single_val_split: Minimum validation rows required to allow
         learning ensemble/calibration weights on a single train/val split
         instead of full CV. 0 means always doing full CV.
+      cache_context: If True, encode the in-context (training) rows once per
+        ensemble member at fit() time and reuse that cache (per-layer K/V
+        and column-embedder induced-point reprs) on every predict_proba()
+        call, instead of re-encoding the full context on every call.
+        With maybe_quantize_kv_cache=False, the cached path is a pure speedup:
+        results are numerically identical (within floating point) to
+        cache_context=False. Only supported on the PyTorch backend; raises
+        NotImplementedError for JAX models.
+      maybe_quantize_kv_cache: If True (default) and cache_context=True,
+        int8-quantize each ensemble member's cached ICL K/V right after
+        fit() builds it (per-tensor symmetric quantization). This lets every
+        member's cache stay resident on the GPU at once without exhausting
+        device memory; it introduces small int8 rounding error, typically
+        negligible for reported metrics. Ignored when cache_context=False.
+      keep_cache_on_device: If True (default), keep every ensemble member's
+        context cache on the model's device between predict_proba() calls. If
+        False, caches are moved to CPU after fit() and transferred back to the
+        device on every predict_proba() call, trading latency for lower
+        steady-state device memory. Ignored when cache_context=False.
     """
     self.model = model
     self.n_estimators = n_estimators
@@ -1956,12 +2473,11 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
     self.nnls_beta = nnls_beta
     self.calibration_lambda = calibration_lambda
     self.min_rows_for_single_val_split = min_rows_for_single_val_split
+    self.cache_context = cache_context
+    self.maybe_quantize_kv_cache = maybe_quantize_kv_cache
+    self.keep_cache_on_device = keep_cache_on_device
     if self.average_logits and self.enable_nnls:
       raise ValueError("average_logits and enable_nnls cannot both be True.")
-    if self.max_num_rows is not None and self.enable_nnls:
-      raise ValueError(
-          "max_num_rows and enable_nnls cannot both be set at this time."
-      )
 
   @classmethod
   def ensemble(cls, model: Any, **overrides: Any) -> "TabFMClassifier":
@@ -2064,6 +2580,15 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
       n_cat = 0
     cat_features = list(range(n_cat))
 
+    is_sampling = (
+        self.max_num_rows is not None and self.max_num_rows < X.shape[0]
+    )
+    needs_validation = self.enable_nnls or (
+        self.active_calibration_method_ is not None
+        and self.active_calibration_method_ != "none"
+    )
+    reserve_holdout = is_sampling and needs_validation
+
     # Fit ensemble generator to create multiple dataset views
     self.ensemble_generator_ = EnsembleGenerator(
         n_estimators=self.n_estimators,
@@ -2079,15 +2604,18 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
         n_feature_crosses=self.n_feature_crosses,
         n_svd_features=self.n_svd_features,
         total_svd_pool=self.total_svd_pool,
+        reserve_holdout_set=reserve_holdout,
     )
     self.ensemble_generator_.fit(X, y)
 
+    if self.cache_context:
+      self._build_context_cache()
+
     oof_probs_fit = None
-    if self.enable_nnls or (
-        self.active_calibration_method_ is not None
-        and self.active_calibration_method_ != "none"
-    ):
-      oof_probs = self.predict_oof_proba(cv=self.num_folds_for_cv)
+    y_orig_fit = None
+    y_fit = None
+    if needs_validation:
+      oof_probs, val_idx = self._predict_oof_proba(cv=self.num_folds_for_cv)
       val_idx = getattr(self, "oof_val_indices_", None)
       if val_idx is not None:
         oof_probs_fit = oof_probs[:, val_idx, :]
@@ -2098,7 +2626,9 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
         y_orig_fit = y_orig
         y_fit = y
 
-    if self.enable_nnls and oof_probs_fit is not None:
+    if self.enable_nnls:
+      assert oof_probs_fit is not None
+      assert y_orig_fit is not None
       n_classes = self.n_classes_
       n_est, n_tr, _ = oof_probs_fit.shape
 
@@ -2126,8 +2656,9 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
     if (
         self.active_calibration_method_ is not None
         and self.active_calibration_method_ != "none"
-        and oof_probs_fit is not None
     ):
+      assert oof_probs_fit is not None
+      assert y_fit is not None
       if self.enable_nnls:
         P = np.tensordot(self.ensemble_weights_, oof_probs_fit, axes=(0, 0))
       else:
@@ -2139,6 +2670,85 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
       self._fit_calibration(P, y_fit)
 
     return self
+
+  def _build_context_cache(self) -> None:
+    """Prefills and caches each ensemble member's in-context (training) rows.
+
+    Called from fit() when cache_context=True. Runs model.prefill()
+    once per ensemble member (batched the same way _batch_forward() batches
+    the uncached forward pass, via self.batch_size) and stores the
+    resulting caches on self.context_caches_, alongside the per-member
+    categorical masks / active-feature counts needed to later decode test
+    rows against those caches (see _predict_proba_internal_cached()).
+
+    Only supported on the PyTorch backend: the JAX backend's prefill()/
+    decode() are not wired up here (this classifier's caching path assumes
+    the PyTorch TabFM.prefill()/decode() cache/tensor contracts).
+
+    Raises:
+      NotImplementedError: If self.model is not a PyTorch nn.Module.
+    """
+    is_torch = HAS_TORCH and isinstance(self.model, torch.nn.Module)
+    if not is_torch:
+      raise NotImplementedError(
+          "cache_context=True is only implemented for the PyTorch TabFM"
+          " backend; the JAX backend's prefill()/decode() are not wired up"
+          " here yet."
+      )
+
+    self.context_caches_, self._context_n_members_ = (
+        _build_context_cache_pytorch(
+            self.model, self.ensemble_generator_, self.batch_size,
+            maybe_quantize_kv_cache=self.maybe_quantize_kv_cache,
+            keep_cache_on_device=self.keep_cache_on_device,
+        )
+    )
+
+  def _predict_proba_internal_cached(
+      self, X_transformed: np.ndarray
+  ) -> np.ndarray:
+    """cache_context=True counterpart of _predict_proba_internal().
+
+    Builds test-only feature tensors (via transform_test_only(), which does
+    not concatenate the training context) and decodes each ensemble member's
+    test chunk against its cached context, built once by
+    _build_context_cache() at fit() time. It reuses the same batching,
+    class-shift correction, and output-dim checks as the uncached path.
+
+    Args:
+      X_transformed: Already-X_encoder_-transformed test features.
+
+    Returns:
+      Array of shape (n_estimators_total, n_test_samples, n_classes) of raw
+      (class-shift-corrected) logits, matching _predict_proba_internal()'s
+      return contract.
+    """
+    if not hasattr(self, "context_caches_"):
+      raise RuntimeError(
+          "cache_context=True but no context cache was found; call fit()"
+          " first."
+      )
+
+    outputs = _decode_context_cache_pytorch(
+        self.model, self.ensemble_generator_, X_transformed,
+        self.context_caches_, self._context_n_members_, self.batch_size,
+        keep_cache_on_device=self.keep_cache_on_device,
+    )
+
+    _check_classifier_output_dim(outputs.shape[-1], self.n_classes_)
+    outputs = outputs[..., :self.n_classes_]
+
+    class_shift_offsets = []
+    for offsets in self.ensemble_generator_.class_shift_offsets_.values():
+      class_shift_offsets.extend(offsets)
+
+    all_logits = []
+    for i, offset in enumerate(class_shift_offsets):
+      out = outputs[i]
+      out = np.concatenate([out[..., offset:], out[..., :offset]], axis=-1)
+      all_logits.append(out)
+
+    return np.stack(all_logits, axis=0)
 
   @jt.typed
   def _batch_forward(
@@ -2260,10 +2870,6 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
       )
 
       if not hasattr(self, _has_compiled_attr):
-        data_sharding = NamedSharding(
-            jax.sharding.Mesh(jax.devices(), ("data",)), PartitionSpec("data")
-        )
-
         if cat_masks is not None and hasattr(self.model, "cell_embedder"):
 
           @nnx.jit(
@@ -2415,9 +3021,44 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
 
       return np.concatenate(outputs, axis=0)
 
+  def __getstate__(self):
+    """Drops memoized compiled predict functions from the pickled state.
+
+    The first predict memoizes nnx.jit-compiled step functions on the
+    estimator (see _batch_forward()). Those closures cannot be pickled; they
+    are pure caches and are rebuilt lazily on the next predict.
+    """
+    state = dict(super().__getstate__())
+    for attr in _COMPILED_PREDICT_CACHE_ATTRS:
+      state.pop(attr, None)
+    return state
+
   @jt.typed
-  def predict_oof_proba(self, cv: int = 5) -> jt.Float[Array | np.ndarray, "E N K"]:
-    """Perform out-of-fold predictions on the training set for each ensemble member."""
+  def _predict_oof_proba(
+      self, cv: int = 5
+  ) -> tuple[
+    jt.Float[Array | np.ndarray, "E N K"],
+    Optional[jt.Int[Array | np.ndarray, "V"]],
+  ]:
+    """Perform out-of-fold predictions on some or all training samples.
+
+    Predictions are either made using cross-validation, a single train/val
+    split, or a pre-computed holdout set. A holdout set is used when the
+    ensemble generator has a `holdout_indices` attribute. Otherwise, the
+    function decides whether to use cross-validation or a single train/val
+    split based on the number of rows and the `min_rows_for_single_val_split`
+    attribute. Regardless of the method, the output is structured such that (1)
+    there are predictions for every ensemble member on a shared set of rows and
+    (2) every prediction is generated without leakage.
+
+    Args:
+      cv: Number of cross-validation folds to use for data splitting.
+
+    Returns:
+      Tuple of (1) Out-of-fold probability predictions of shape (n_estimators,
+        n_samples, n_classes) and (2) the indices of the rows that have
+        predictions or None if all rows have predictions.
+    """
     check_is_fitted(self)
 
     N = self.ensemble_generator_.X_.shape[0]
@@ -2432,32 +3073,40 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
         all_configs.append((norm_method, config))
     n_estimators = len(all_configs)
 
-    kf = KFold(n_splits=cv, shuffle=True, random_state=self.random_state)
-    # Take the number of rows from the first config if max_num_rows is given,
-    # or use N otherwise.
-    _, _, _, first_row_sub_pattern = all_configs[0][1]
-    n_rows = (
-        len(first_row_sub_pattern) if first_row_sub_pattern is not None else N
-    )
-    folds_base = list(kf.split(np.arange(n_rows)))
-
-    if (
-        getattr(self, "min_rows_for_single_val_split", 0) > 0
-        and len(folds_base[0][1]) >= self.min_rows_for_single_val_split
-    ):
-      folds_to_run = folds_base[:1]
-    else:
-      folds_to_run = folds_base
-
     outputs_oof = np.zeros((n_estimators, N, n_classes))
+    oof_val_indices = None
 
-    self.oof_val_indices_ = None
-    for fold_idx, (train_fold, val_fold) in enumerate(folds_to_run):
-      data_fold, val_indices_list = self.ensemble_generator_.transform_fold(
-          train_fold, val_fold
+    if self.ensemble_generator_.holdout_indices is not None:
+      oof_val_indices = self.ensemble_generator_.holdout_indices
+      folds_data = [self.ensemble_generator_.transform_holdout()]
+    else:
+      kf = KFold(n_splits=cv, shuffle=True, random_state=self.random_state)
+      # Take the number of rows from the first config if max_num_rows is given,
+      # or use N otherwise.
+      _, _, _, first_row_sub_pattern = all_configs[0][1]
+      n_rows = (
+          len(first_row_sub_pattern) if first_row_sub_pattern is not None else N
       )
-      if fold_idx == 0 and len(folds_to_run) == 1:
-        self.oof_val_indices_ = val_indices_list[0]
+      folds_base = list(kf.split(np.arange(n_rows)))
+
+      if (
+          getattr(self, "min_rows_for_single_val_split", 0) > 0
+          and len(folds_base[0][1]) >= self.min_rows_for_single_val_split
+      ):
+        folds_to_run = folds_base[:1]
+      else:
+        folds_to_run = folds_base
+
+      folds_data = []
+      for fold_idx, (train_fold, val_fold) in enumerate(folds_to_run):
+        data_fold, val_indices_list = self.ensemble_generator_.transform_fold(
+            train_fold, val_fold
+        )
+        if fold_idx == 0 and len(folds_to_run) == 1:
+          oof_val_indices = val_indices_list[0]
+        folds_data.append((data_fold, val_indices_list))
+
+    for data_fold, val_indices_list in folds_data:
       (
           Xs_batch,
           ys_batch,
@@ -2469,6 +3118,7 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
       out = self._batch_forward(
           Xs_batch, ys_batch, cat_masks_batch, ds=ds_batch
       )
+      _check_classifier_output_dim(out.shape[-1], n_classes)
       out = out[..., :n_classes]
 
       for i, (_, shift_offset, _, _) in enumerate(configs_flat):
@@ -2481,7 +3131,7 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
         )
         outputs_oof[i, val_indices_list[i]] = out_i
 
-    return outputs_oof
+    return outputs_oof, oof_val_indices
 
   @jt.typed
   def _fit_calibration(
@@ -2606,6 +3256,10 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
       )
 
     X_transformed = self.X_encoder_.transform(X)
+
+    if getattr(self, "cache_context", False):
+      return self._predict_proba_internal_cached(X_transformed)
+
     data = self.ensemble_generator_.transform(X_transformed)
     (
         Xs_all,
@@ -2616,6 +3270,7 @@ class TabFMClassifier(ClassifierMixin, BaseEstimator):
     ) = self.ensemble_generator_.prepare_ensemble_tensors(data)
 
     outputs = self._batch_forward(Xs_all, ys_all, cat_masks_all, ds=ds_all)
+    _check_classifier_output_dim(outputs.shape[-1], self.n_classes_)
     outputs = outputs[..., :self.n_classes_]
 
     # Extract class shift offsets from ensemble generator
@@ -2771,6 +3426,9 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
       enable_nnls: bool = False,
       nnls_beta: float = 0.75,
       min_rows_for_single_val_split: int = 2000,
+      cache_context: bool = False,
+      maybe_quantize_kv_cache: bool = True,
+      keep_cache_on_device: bool = True,
   ):
     """Initialises the regressor.
 
@@ -2803,6 +3461,25 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
       min_rows_for_single_val_split: Minimum validation rows required to allow
         learning ensemble weights on a single train/val split instead of full
         CV. 0 means always doing full CV.
+      cache_context: If True, encode the in-context (training) rows once per
+        ensemble member at fit() time and reuse that cache (per-layer K/V
+        and column-embedder induced-point reprs) on every predict() call,
+        instead of re-encoding the full context on every call.
+        With maybe_quantize_kv_cache=False, the cached path is a pure speedup:
+        results are numerically identical (within floating point) to
+        cache_context=False. Only supported on the PyTorch backend; raises
+        NotImplementedError for JAX models.
+      maybe_quantize_kv_cache: If True (default) and cache_context=True,
+        int8-quantize each ensemble member's cached ICL K/V right after
+        fit() builds it (per-tensor symmetric quantization). This lets every
+        member's cache stay resident on the GPU at once without exhausting
+        device memory; it introduces small int8 rounding error, typically
+        negligible for reported metrics. Ignored when cache_context=False.
+      keep_cache_on_device: If True (default), keep every ensemble member's
+        context cache on the model's device between predict() calls. If False,
+        caches are moved to CPU after fit() and transferred back to the device
+        on every predict() call, trading latency for lower steady-state
+        device memory. Ignored when cache_context=False.
     """
     self.model = model
     self.n_estimators = n_estimators
@@ -2824,10 +3501,9 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
     self.enable_nnls = enable_nnls
     self.nnls_beta = nnls_beta
     self.min_rows_for_single_val_split = min_rows_for_single_val_split
-    if self.max_num_rows is not None and self.enable_nnls:
-      raise ValueError(
-          "max_num_rows and enable_nnls cannot both be set at this time."
-      )
+    self.cache_context = cache_context
+    self.maybe_quantize_kv_cache = maybe_quantize_kv_cache
+    self.keep_cache_on_device = keep_cache_on_device
 
   @classmethod
   def ensemble(cls, model: Any, **overrides: Any) -> "TabFMRegressor":
@@ -2892,8 +3568,18 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
     cat_features = list(range(n_cat))
 
     self.y_scaler_ = StandardScaler()
+    # Keep ndarray output even if the user set a global
+    # sklearn.set_config(transform_output="pandas"): otherwise fit_transform
+    # returns a DataFrame, which has no .flatten().
+    self.y_scaler_.set_output(transform="default")
     y = self.y_scaler_.fit_transform(y.reshape(-1, 1)).flatten()
 
+    is_sampling = (
+        self.max_num_rows is not None and self.max_num_rows < X.shape[0]
+    )
+    needs_validation = self.enable_nnls
+    reserve_holdout = is_sampling and needs_validation
+    # Fit ensemble generator to create multiple dataset views
     self.ensemble_generator_ = EnsembleGenerator(
         n_estimators=self.n_estimators,
         norm_methods=self.norm_methods or ["none", "power"],
@@ -2909,14 +3595,17 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
         n_feature_crosses=self.n_feature_crosses,
         n_svd_features=self.n_svd_features,
         total_svd_pool=self.total_svd_pool,
+        reserve_holdout_set=reserve_holdout,
     )
     self.ensemble_generator_.fit(X, y)
 
+    if self.cache_context:
+      self._build_context_cache()
+
     if self.enable_nnls:
-      self.y_oof_scaled_ = self._compute_oof_preds_scaled(
+      self.y_oof_scaled_, val_idx = self._compute_oof_preds_scaled(
           cv=self.num_folds_for_cv
       )
-      val_idx = getattr(self, "oof_val_indices_", None)
       y_oof_scaled_fit = (
           self.y_oof_scaled_[:, val_idx]
           if val_idx is not None
@@ -2941,6 +3630,71 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
       )
 
     return self
+
+  def _build_context_cache(self) -> None:
+    """Prefills and caches each ensemble member's in-context (training) rows.
+
+    Called from fit() when cache_context=True. Mirrors
+    TabFMClassifier._build_context_cache() via the shared
+    _build_context_cache_pytorch() helper: runs model.prefill() once
+    per ensemble member (batched the same way _batch_forward() batches the
+    uncached forward pass, via self.batch_size) and stores the resulting
+    caches on self.context_caches_ for later decoding of test rows (see
+    _predict_internal_cached()).
+
+    Only supported on the PyTorch backend: the JAX backend's prefill()/
+    decode() are not wired up here (this regressor's caching path assumes
+    the PyTorch TabFM.prefill()/decode() cache/tensor contracts).
+
+    Raises:
+      NotImplementedError: If self.model is not a PyTorch nn.Module.
+    """
+    is_torch = HAS_TORCH and isinstance(self.model, torch.nn.Module)
+    if not is_torch:
+      raise NotImplementedError(
+          "cache_context=True is only implemented for the PyTorch TabFM"
+          " backend; the JAX backend's prefill()/decode() are not wired up"
+          " here yet."
+      )
+
+    self.context_caches_, self._context_n_members_ = (
+        _build_context_cache_pytorch(
+            self.model, self.ensemble_generator_, self.batch_size,
+            maybe_quantize_kv_cache=self.maybe_quantize_kv_cache,
+            keep_cache_on_device=self.keep_cache_on_device,
+        )
+    )
+
+  def _predict_internal_cached(
+      self, X_transformed: np.ndarray
+  ) -> np.ndarray:
+    """cache_context=True counterpart of _predict_internal().
+
+    Decodes each ensemble member's test chunk against its cached context
+    (built once by _build_context_cache() at fit() time) via the shared
+    _decode_context_cache_pytorch() helper, then squeezes the trailing
+    singleton output dimension exactly as _predict_internal() does.
+
+    Args:
+      X_transformed: Already-X_encoder_-transformed test features.
+
+    Returns:
+      Array of shape (n_estimators_total, n_test_samples) of scaled
+      predictions, matching _predict_internal()'s return contract.
+    """
+    if not hasattr(self, "context_caches_"):
+      raise RuntimeError(
+          "cache_context=True but no context cache was found; call fit()"
+          " first."
+      )
+
+    outputs = _decode_context_cache_pytorch(
+        self.model, self.ensemble_generator_, X_transformed,
+        self.context_caches_, self._context_n_members_, self.batch_size,
+        keep_cache_on_device=self.keep_cache_on_device,
+    )
+    _check_regressor_output_dim(outputs.shape[-1])
+    return outputs.squeeze(-1)
 
   @jt.typed
   def _batch_forward(
@@ -3039,10 +3793,6 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
       )
 
       if not hasattr(self, _has_compiled_attr):
-        data_sharding = NamedSharding(
-            jax.sharding.Mesh(jax.devices(), ("data",)), PartitionSpec("data")
-        )
-
         if cat_masks is not None and hasattr(self.model, "cell_embedder"):
 
           @nnx.jit(
@@ -3190,25 +3940,46 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
     """Inverse transform target values."""
     return self.y_scaler_.inverse_transform(y_scaled.reshape(-1, 1)).flatten()
 
+  def __getstate__(self):
+    """Drops memoized compiled predict functions from the pickled state.
+
+    The first predict memoizes nnx.jit-compiled step functions on the
+    estimator (see _batch_forward()). Those closures cannot be pickled; they
+    are pure caches and are rebuilt lazily on the next predict.
+    """
+    state = dict(super().__getstate__())
+    for attr in _COMPILED_PREDICT_CACHE_ATTRS:
+      state.pop(attr, None)
+    return state
+
+
   @jt.typed
-  def predict_oof(self, cv: int = 5) -> jt.Float[Array | np.ndarray, "E N"]:
-    """Perform out-of-fold predictions on the training set for each ensemble member."""
-    check_is_fitted(self)
-
-    outputs_oof_scaled = self._compute_oof_preds_scaled(cv=cv)
-    n_estimators, N = outputs_oof_scaled.shape
-
-    outputs_oof = np.zeros((n_estimators, N))
-    for i in range(n_estimators):
-      outputs_oof[i, :] = self._inverse_transform_y(outputs_oof_scaled[i])
-
-    return outputs_oof
-
   def _compute_oof_preds_scaled(
       self,
       cv: int = 5,
-  ) -> np.ndarray:
-    """Helper to compute OOF predictions in the scaled space."""
+  ) -> tuple[
+    jt.Float[Array | np.ndarray, "E N"],
+    Optional[jt.Int[Array | np.ndarray, "V"]],
+  ]:
+    """Perform out-of-fold predictions on some or all training samples.
+
+    Predictions are either made using cross-validation, a single train/val
+    split, or a pre-computed holdout set. A holdout set is used when the
+    ensemble generator has a `holdout_indices` attribute. Otherwise, the
+    function decides whether to use cross-validation or a single train/val
+    split based on the number of rows and the `min_rows_for_single_val_split`
+    attribute. Regardless of the method, the output is structured such that (1)
+    there are predictions for every ensemble member on a shared set of rows and
+    (2) every prediction is generated without leakage.
+
+    Args:
+      cv: Number of cross-validation folds to use for data splitting.
+
+    Returns:
+      Tuple of (1) Out-of-fold scaled predictions of shape (n_estimators,
+        n_samples, n_classes) and (2) the indices of the rows that have
+        predictions or None if all rows have predictions.
+    """
     check_is_fitted(self)
 
     N = self.ensemble_generator_.X_.shape[0]
@@ -3222,32 +3993,40 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
         all_configs.append((norm_method, config))
     n_estimators = len(all_configs)
 
-    kf = KFold(n_splits=cv, shuffle=True, random_state=self.random_state)
-    # Take the number of rows from the first config if max_num_rows is given,
-    # or use N otherwise.
-    _, _, _, first_row_sub_pattern = all_configs[0][1]
-    n_rows = (
-        len(first_row_sub_pattern) if first_row_sub_pattern is not None else N
-    )
-    folds_base = list(kf.split(np.arange(n_rows)))
-
     outputs_oof = np.zeros((n_estimators, N))
+    oof_val_indices = None
 
-    if (
-        getattr(self, "min_rows_for_single_val_split", 0) > 0
-        and len(folds_base[0][1]) >= self.min_rows_for_single_val_split
-    ):
-      folds_to_run = folds_base[:1]
+    if self.ensemble_generator_.holdout_indices is not None:
+      oof_val_indices = self.ensemble_generator_.holdout_indices
+      folds_data = [self.ensemble_generator_.transform_holdout()]
     else:
-      folds_to_run = folds_base
-
-    self.oof_val_indices_ = None
-    for fold_idx, (train_fold, val_fold) in enumerate(folds_to_run):
-      data_fold, val_indices_list = self.ensemble_generator_.transform_fold(
-          train_fold, val_fold
+      kf = KFold(n_splits=cv, shuffle=True, random_state=self.random_state)
+      # Take the number of rows from the first config if max_num_rows is given,
+      # or use N otherwise.
+      _, _, _, first_row_sub_pattern = all_configs[0][1]
+      n_rows = (
+          len(first_row_sub_pattern) if first_row_sub_pattern is not None else N
       )
-      if fold_idx == 0 and len(folds_to_run) == 1:
-        self.oof_val_indices_ = val_indices_list[0]
+      folds_base = list(kf.split(np.arange(n_rows)))
+
+      if (
+          getattr(self, "min_rows_for_single_val_split", 0) > 0
+          and len(folds_base[0][1]) >= self.min_rows_for_single_val_split
+      ):
+        folds_to_run = folds_base[:1]
+      else:
+        folds_to_run = folds_base
+
+      folds_data = []
+      for fold_idx, (train_fold, val_fold) in enumerate(folds_to_run):
+        data_fold, val_indices_list = self.ensemble_generator_.transform_fold(
+            train_fold, val_fold
+        )
+        if fold_idx == 0 and len(folds_to_run) == 1:
+          oof_val_indices = val_indices_list[0]
+        folds_data.append((data_fold, val_indices_list))
+
+    for data_fold, val_indices_list in folds_data:
       (
           Xs_batch,
           ys_batch,
@@ -3259,21 +4038,27 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
       out = self._batch_forward(
           Xs_batch, ys_batch, cat_masks_batch, ds=ds_batch
       )
+      _check_regressor_output_dim(out.shape[-1])
 
       preds = out.squeeze(-1)
 
       for i in range(n_estimators):
         outputs_oof[i, val_indices_list[i]] = preds[i]
 
-    return outputs_oof
+    return outputs_oof, oof_val_indices
 
   @jt.typed
   def _predict_internal(self, X: Any) -> jt.Float[Array | np.ndarray, "E T"]:
     """Predict regression target for test samples."""
+    check_is_fitted(self)
     if isinstance(X, np.ndarray) and len(X.shape) == 1:
       raise ValueError("The provided input X is one-dimensional. Reshape your data.")
 
     X_transformed = self.X_encoder_.transform(X)
+
+    if getattr(self, "cache_context", False):
+      return self._predict_internal_cached(X_transformed)
+
     data = self.ensemble_generator_.transform(X_transformed)
     (
         Xs_all,
@@ -3284,6 +4069,7 @@ class TabFMRegressor(RegressorMixin, BaseEstimator):
     ) = self.ensemble_generator_.prepare_ensemble_tensors(data)
 
     output = self._batch_forward(Xs_all, ys_all, cat_masks_all, ds=ds_all)
+    _check_regressor_output_dim(output.shape[-1])
     predictions = output.squeeze(-1)
     return predictions
 
