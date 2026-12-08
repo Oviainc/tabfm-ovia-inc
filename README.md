@@ -14,7 +14,7 @@ The tabular-model seat of the infrastructure and data group in our collection:
 
 - The complete upstream project at the fork point (Python, the `tabfm` package, `examples/`, `results/`, and `requirements.txt`): a pretrained model that reads training rows as context and predicts on new samples through in-context learning, rather than fitting parameters per dataset.
 - Two interchangeable backends preserved in the code: JAX (Flax `nnx`) and PyTorch, with the pretrained TabFM v1.0.0 weights downloaded and loaded automatically through Hugging Face Hub.
-- A scikit-learn compatible surface — `TabFMClassifier` and `TabFMRegressor` with `fit`, `predict`, and `predict_proba` — handling mixed numerical and categorical features, ordinal encoding, and numerical scaling inside the familiar estimator shape.
+- A scikit-learn compatible surface, `TabFMClassifier` and `TabFMRegressor` with `fit`, `predict`, and `predict_proba`, handling mixed numerical and categorical features, ordinal encoding, and numerical scaling inside the familiar estimator shape.
 - Runnable examples for classification and regression, including TabArena variants, and recorded evaluation results in `results/` as parquet tables from the fork point.
 - No picture is added in this pass: the repository holds no image files of its own, so no header image exists to use from the project's own assets. A social preview candidate is noted in the prepared repository details only.
 
@@ -22,23 +22,23 @@ Upstream carries about 2,860 stars at the time of this pass. Upstream records th
 
 ## Story
 
-TabFM opened as a public project under google-research on June 16, 2026, and reached its initial 1.0.0 release on June 29, 2026, per the changelog preserved in this repository. The shape is distinct on the model shelf: most foundation models in the collection work on text, images, or video, while business data most often arrives as tables — rows, columns, mixed types, missing structure. TabFM treats that table as context. Training examples go in as context at inference time, and predictions come out without a per-dataset training run, in the same in-context pattern used by language models, applied to regression and classification.
+TabFM opened as a public project under google-research on June 16, 2026, and reached its initial 1.0.0 release on June 29, 2026, per the changelog preserved in this repository. The shape is distinct on the model shelf: most foundation models in the collection work on text, images, or video, while business data most often arrives as tables, rows, columns, mixed types, missing structure. TabFM treats that table as context. Training examples go in as context at inference time, and predictions come out without a per-dataset training run, in the same in-context pattern used by language models, applied to regression and classification.
 
 We forked the project on July 2, 2026, at the July 1, 2026 snapshot (tip commit 05f2c8e, the merge fixing classifier prediction label types), into the infrastructure and other group of the Oviainc collection. In role, this fork is the tabular foundation model seat: the place where zero-shot prediction on structured business data gets evaluated beside the conventional per-dataset modelling route held elsewhere in the collection, including our own data-science and machine-learning-engineering repositories.
 
 What we evaluate here is the zero-shot claim in practice, with its limits kept visible:
 
-- **Zero-shot quality against a trained baseline** — recorded TabArena results in `results/` are the starting claim; the test that matters is accuracy and calibration on ordinary business tables against a gradient-boosted or scikit-learn baseline trained on the same rows.
-- **Context limits** — in-context learning means the training rows travel with each prediction; how many rows and columns fit usefully, and what sampling or context caching (added upstream after the fork point) changes, decides the usable dataset size.
-- **Backend shape** — JAX and PyTorch builds of the same model allow a direct comparison of install weight, speed, and hardware fit before any deployment choice.
-- **Mixed-type handling** — categorical and numerical columns arrive together in real tables; the encoding and scaling behaviour inside the estimator decides how much preparation work remains outside the model.
+- **Zero-shot quality against a trained baseline**, recorded TabArena results in `results/` are the starting claim; the test that matters is accuracy and calibration on ordinary business tables against a gradient-boosted or scikit-learn baseline trained on the same rows.
+- **Context limits**, in-context learning means the training rows travel with each prediction; how many rows and columns fit usefully, and what sampling or context caching (added upstream after the fork point) changes, decides the usable dataset size.
+- **Backend shape**, JAX and PyTorch builds of the same model allow a direct comparison of install weight, speed, and hardware fit before any deployment choice.
+- **Mixed-type handling**, categorical and numerical columns arrive together in real tables; the encoding and scaling behaviour inside the estimator decides how much preparation work remains outside the model.
 
 Where the project fits our work:
 
-- **Business intelligence and data** — the direct fit: tabular prediction is the core of forecasting, scoring, churn, pricing, and operational reporting work; a foundation model that predicts on a new table without a training project changes the cost of a first answer.
-- **AI agents** — agent systems that answer questions over business data need a prediction step as well as a language step; a scikit-learn shaped tabular model is a tool an agent workflow can call with a table and get a scored result back.
-- **Context engineering** — TabFM is in-context learning outside language: the training table is the context, and its size, ordering, and selection shape the prediction; the same discipline of what goes into context, and what stays out, applies directly.
-- **Virtual production** — a lighter fit: production and scheduling data is tabular, and quick zero-shot estimates on budgets, timelines, and resource tables are the plausible evaluation surface, not the media pipeline itself.
+- **Business intelligence and data**, the direct fit: tabular prediction is the core of forecasting, scoring, churn, pricing, and operational reporting work; a foundation model that predicts on a new table without a training project changes the cost of a first answer.
+- **AI agents**, agent systems that answer questions over business data need a prediction step as well as a language step; a scikit-learn shaped tabular model is a tool an agent workflow can call with a table and get a scored result back.
+- **Context engineering**, TabFM is in-context learning outside language: the training table is the context, and its size, ordering, and selection shape the prediction; the same discipline of what goes into context, and what stays out, applies directly.
+- **Virtual production**, a lighter fit: production and scheduling data is tabular, and quick zero-shot estimates on budgets, timelines, and resource tables are the plausible evaluation surface, not the media pipeline itself.
 
 ## Modifications by Ovia Inc
 
@@ -50,15 +50,15 @@ Current with upstream. This fork carries the July 1, 2026 snapshot (tip commit 0
 
 ## Related repositories
 
-- [ai-services](https://github.com/Oviainc/ai-services) — our flagship site: AI agents, machine learning in production, and AI products for business
-- [data-science](https://github.com/Oviainc/data-science) — our own data-science foundation repository, held beside this fork for the conventional modelling comparison
-- [machine-learning-engineering](https://github.com/Oviainc/machine-learning-engineering) — our own machine-learning engineering foundation repository: production practice beside foundation-model evaluation
-- [mcp-toolbox-ovia-inc](https://github.com/Oviainc/mcp-toolbox-ovia-inc) — the data-access layer of the agent collection: database tools that feed tabular work
-- [xy-ovia-inc](https://github.com/Oviainc/xy-ovia-inc) — charting for data work in the collection, the presentation side of the same BI and data shelf
+- [ai-services](https://github.com/Oviainc/ai-services), our flagship site: AI agents, machine learning in production, and AI products for business
+- [data-science](https://github.com/Oviainc/data-science), our own data-science foundation repository, held beside this fork for the conventional modelling comparison
+- [machine-learning-engineering](https://github.com/Oviainc/machine-learning-engineering), our own machine-learning engineering foundation repository: production practice beside foundation-model evaluation
+- [mcp-toolbox-ovia-inc](https://github.com/Oviainc/mcp-toolbox-ovia-inc), the data-access layer of the agent collection: database tools that feed tabular work
+- [xy-ovia-inc](https://github.com/Oviainc/xy-ovia-inc), charting for data work in the collection, the presentation side of the same BI and data shelf
 
 ## Working with us
 
-Start from our site: https://oviainc.github.io/ai-services/ — the contact form there is the fastest way to reach us.
+Start from our site: https://oviainc.github.io/ai-services/, the contact form there is the fastest way to reach us.
 
 ## Licence
 
@@ -66,7 +66,7 @@ Apache-2.0, as recorded in the LICENSE file in this fork and upstream. Upstream 
 
 ---
 
-Ovia Inc — Artificial Intelligence & Context Engineering. Based in Canada, working wherever the work is.
+Ovia Inc, Artificial Intelligence & Context Engineering. Based in Canada, working wherever the work is.
 
 ---
 # TabFM: Tabular Foundation Models
